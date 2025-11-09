@@ -1,0 +1,240 @@
+import aie
+import ipywidgets as widgets
+from IPython.display import display, clear_output
+
+# -------------------------- 1. 平台初始化与全局变量定义 --------------------------
+aie.Authenticate()
+aie.Initialize()
+
+# 定义可选研究区域（城市）列表（可根据需求扩展）
+CITY_LIST = [
+    {'name': '焦作市', 'dataset': 'China_City', 'filter_key': 'city'},
+    {'name': '郑州市', 'dataset': 'China_City', 'filter_key': 'city'},
+    {'name': '洛阳市', 'dataset': 'China_City', 'filter_key': 'city'},
+    {'name': '河南省', 'dataset': 'China_Province', 'filter_key': 'province'}
+]
+
+# 全局变量存储当前选择的参数和结果
+current_params = {
+    'start_date': '2019-06-01',
+    'end_date': '2019-08-31',
+    'city': CITY_LIST[0],  # 默认选择焦作市
+    'cloud_cover': 10.0    # 最大云量阈值
+}
+current_results = {}  # 存储计算结果（影像、指数等）
+
+
+# -------------------------- 2. UI控件创建 --------------------------
+# 2.1 区域选择下拉框
+city_selector = widgets.Dropdown(
+    options=[(city['name'], city) for city in CITY_LIST],
+    value=CITY_LIST[0],
+    description='研究区域:',
+    style={'description_width': 'initial'},
+    layout={'width': '300px'}
+)
+
+# 2.2 时间范围选择器（日期输入框）
+start_date_picker = widgets.DatePicker(
+    value=widgets.DatePicker.value_from_datetime('2019-06-01'),
+    description='开始日期:',
+    style={'description_width': 'initial'},
+    layout={'width': '250px'}
+)
+end_date_picker = widgets.DatePicker(
+    value=widgets.DatePicker.value_from_datetime('2019-06-30'),
+    description='结束日期:',
+    style={'description_width': 'initial'},
+    layout={'width': '250px'}
+)
+
+# 2.3 云量阈值滑块
+cloud_cover_slider = widgets.FloatSlider(
+    value=10.0,
+    min=0.0,
+    max=20.0,
+    step=0.5,
+    description='最大云量(%)',
+    style={'description_width': 'initial'},
+    layout={'width': '300px'}
+)
+
+# 2.4 执行按钮
+run_btn = widgets.Button(
+    description='执行分析',
+    button_style='success',
+    icon='play',
+    layout={'width': '150px', 'margin': '10px 0'}
+)
+
+# 2.5 结果输出区域（用于显示地图和日志）
+output = widgets.Output(layout={'border': '1px solid #ccc', 'margin': '10px 0'})
+
+
+# -------------------------- 3. 核心分析函数（数据处理+计算+可视化） --------------------------
+def run_analysis(city, start_date, end_date, cloud_cover):
+    """
+    执行遥感数据检索、处理、参数计算与可视化
+    参数：
+        city: 字典，包含区域名称、数据集名、筛选字段
+        start_date: 字符串，开始日期（格式'YYYY-MM-DD'）
+        end_date: 字符串，结束日期（格式'YYYY-MM-DD'）
+        cloud_cover: 浮点数，最大云量阈值（0-20）
+    """
+    try:
+        with output:
+            clear_output()  # 清空之前的结果
+            print(f"=== 开始分析：{city['name']}（{start_date} 至 {end_date}，云量≤{cloud_cover}%）===")
+
+            # -------------------------- 步骤1：提取研究区域边界 --------------------------
+            print("1. 提取研究区域边界...")
+            region = aie.FeatureCollection(city['dataset']) \
+                        .filter(aie.Filter.eq(city['filter_key'], city['name']))
+            if region.size().getInfo() == 0:
+                raise ValueError(f"未找到 {city['name']} 的边界数据，请检查区域名称是否正确")
+            print(f"✅ 区域边界提取完成")
+
+            # -------------------------- 步骤2：MODIS土地覆盖数据处理 --------------------------
+            print("2. 加载MODIS土地覆盖数据...")
+            lc_dataset = aie.ImageCollection('MODIS_MCD12Q1_006') \
+                            .filterDate('2020-05-01', '2020-05-31')  # 固定5月（植被茂盛期）
+            lc_imgs = lc_dataset.select(['LC_Type1']).first().clipToCollection(region)
+            print(f"✅ MODIS土地覆盖数据加载完成")
+
+            # -------------------------- 步骤3：Landsat-8数据检索与预处理 --------------------------
+            print("3. 检索Landsat-8影像...")
+            landsat_dataset = aie.ImageCollection('LANDSAT_LC08_C02_T1_L2') \
+                                .filterBounds(region) \
+                                .filterDate(start_date, end_date) \
+                                .filter(aie.Filter.lte('eo:cloud_cover', cloud_cover))
+            img_count = landsat_dataset.size().getInfo()
+            print(f"📊 符合条件的Landsat-8影像数量：{img_count}")
+            if img_count == 0:
+                raise ValueError("未检索到符合条件的Landsat-8影像，请调整时间范围或云量阈值")
+            
+            # 中值合成（去云）+ 裁剪
+            image = landsat_dataset.median().clipToCollection(region)
+            print(f"✅ Landsat-8影像预处理（中值合成+裁剪）完成")
+
+            # -------------------------- 步骤4：核心参数计算 --------------------------
+            print("4. 计算核心环境参数...")
+            
+            # （1）NDVI指数
+            ndvi = image.normalizedDifference(['SR_B5', 'SR_B4']).rename(['NDVI'])
+            
+            # （2）植被覆盖度（FV）
+            min_ndvi = aie.Image(-0.38)
+            max_ndvi = aie.Image(0.68)
+            fv = (ndvi.subtract(min_ndvi).divide(max_ndvi.subtract(min_ndvi))).pow(aie.Image(2)).rename(['FV'])
+            
+            # （3）亮温（TH）
+            th = image.select('ST_B10').multiply(aie.Image(0.00341802)).add(aie.Image(149)).rename(['TH'])
+            
+            # （4）比辐射率（EM）
+            a = aie.Image(0.004)
+            b = aie.Image(0.986)
+            em = fv.multiply(a).add(b).rename(['EM'])
+            
+            # （5）地表温度（LST）
+            tb = th.select(['TH'])
+            eb = em.select(['EM'])
+            lst = tb.divide(tb.multiply(aie.Image(0.00115)).divide(aie.Image(1.4388)).multiply(eb.log()).add(aie.Image(1))).rename(['LST'])
+            print(f"✅ 核心参数计算完成（NDVI、植被覆盖度、亮温、比辐射率、地表温度）")
+
+            # -------------------------- 步骤5：创建地图并加载图层 --------------------------
+            print("5. 生成可视化地图...")
+            # 初始化地图（以Landsat影像中心为中心）
+            map = aie.Map(
+                center=image.getCenter(),
+                height=700,
+                zoom=8 if '市' in city['name'] else 6  # 市级别放大，省级别缩小
+            )
+
+            # （5.1）加载Landsat-8真彩色影像
+            rgb_params = {'bands': ['SR_B4', 'SR_B3', 'SR_B2'], 'min': 8000, 'max': 13000}
+            map.addLayer(image, rgb_params, 'Landsat-8真彩色影像', bounds=region.getBounds())
+
+            # （5.2）加载MODIS土地覆盖数据
+            lc_vis_params = {
+                'min': 1, 'max': 17,
+                'palette': ['#05450a', '#086a10', '#78d203', '#009900', '#c6b044', '#dcd159', 
+                            '#dade48', '#fbff13', '#b6ff05', '#27ff87', '#c24f44', '#a5a5a5', 
+                            '#ff6d4c', '#69fff8', '#f9ffa4', '#1c0dff', '#000000']
+            }
+            map.addLayer(lc_imgs, lc_vis_params, 'MODIS土地覆盖数据', bounds=region.getBounds())
+
+            # （5.3）加载NDVI指数
+            ndvi_params = {
+                'min': -1.0, 'max': 1.0,
+                'palette': ['#FFFFFF', '#CE7E45', '#DF923D', '#F1B555', '#FCD163', '#99B718', 
+                            '#74A901', '#66A000', '#529400', '#3E8601', '#207401', '#056201', 
+                            '#004C00', '#023B01', '#012E01', '#011D01', '#011301']
+            }
+            map.addLayer(ndvi, ndvi_params, 'NDVI指数', bounds=region.getBounds())
+
+            # （5.4）加载植被覆盖度
+            fv_params = {'min': 0, 'max': 1, 'palette': ['#FFFFFF', '#00FF00']}
+            map.addLayer(fv, fv_params, '植被覆盖度', bounds=region.getBounds())
+
+            # （5.5）加载亮温
+            th_params = {'min': 260, 'max': 320, 'palette': ['#0000FF', '#FFFFFF', '#008000']}
+            map.addLayer(th, th_params, '亮温', bounds=region.getBounds())
+
+            # （5.6）加载比辐射率
+            em_params = {'min': 0.986, 'max': 0.990, 'palette': ['#0000FF', '#FFFFFF', '#FF0000']}
+            map.addLayer(em, em_params, '比辐射率', bounds=region.getBounds())
+
+            # （5.7）加载地表温度
+            lst_params = {
+                'min': 291, 'max': 330,
+                'palette': ['#040274', '#040281', '#0502a3', '#0502b8', '#0502ce', '#0502e6',
+                            '#0602ff', '#235cb1', '#307ef3', '#269db1', '#30c8e2', '#32d3ef',
+                            '#3be285', '#3ff38f', '#86e26f', '#3ae237', '#b5e22e', '#d6e21f',
+                            '#fff705', '#ffd611', '#ffb613', '#ff8b13', '#ff6e08', '#ff500d',
+                            '#ff0000', '#de0101', '#c21301', '#a71001', '#911003']
+            }
+            map.addLayer(lst, lst_params, '地表温度', bounds=region.getBounds())
+
+            # 显示地图
+            display(map)
+            print(f"=== 分析完成！可通过地图左侧图层开关控制显示/隐藏 ===")
+
+    except Exception as e:
+        with output:
+            clear_output()
+            print(f"❌ 分析过程出错：{str(e)}")
+
+
+# -------------------------- 4. 按钮点击事件（触发分析） --------------------------
+def on_run_btn_click(b):
+    # 更新当前选择的参数
+    current_params['city'] = city_selector.value
+    current_params['start_date'] = start_date_picker.value.strftime('%Y-%m-%d')
+    current_params['end_date'] = end_date_picker.value.strftime('%Y-%m-%d')
+    current_params['cloud_cover'] = cloud_cover_slider.value
+    
+    # 执行分析
+    run_analysis(
+        city=current_params['city'],
+        start_date=current_params['start_date'],
+        end_date=current_params['end_date'],
+        cloud_cover=current_params['cloud_cover']
+    )
+
+run_btn.on_click(on_run_btn_click)
+
+
+# -------------------------- 5. 显示UI控件和初始结果 --------------------------
+# 布局UI控件（横向排列）
+ui = widgets.HBox([
+    widgets.VBox([city_selector, cloud_cover_slider]),
+    widgets.VBox([start_date_picker, end_date_picker]),
+    widgets.VBox([run_btn])
+])
+
+# 显示UI和输出区域
+display(ui)
+display(output)
+
+# 初始执行一次（默认参数）
+on_run_btn_click(None)
